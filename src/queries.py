@@ -1,7 +1,7 @@
 import time
 import ssl
 import os
-from ldap3 import Server, ALL, Connection, NTLM, SUBTREE, Tls, MODIFY_ADD, MODIFY_REPLACE, SASL, KERBEROS
+from ldap3 import Server, ALL, Connection, NTLM, SUBTREE, LEVEL, Tls, MODIFY_ADD, MODIFY_REPLACE, SASL, KERBEROS
 from impacket.ldap.ldaptypes import SR_SECURITY_DESCRIPTOR, LDAP_SID, ACE, ACCESS_ALLOWED_ACE, ACCESS_MASK
 from rich import print
 import readline
@@ -112,6 +112,63 @@ def list_groups_bfs(conn, base_dn):
                 for submember in groups[cn]:
                     queue.enqueue(submember)
 
+def list_ous(conn, base_dn):
+    """List every OU under base_dn with its direct members (one level down:
+    users, computers, groups, and nested OUs -- not recursed into, since each
+    nested OU gets its own heading in this same listing). Read-only, prints
+    only -- nothing is written to disk."""
+    conn.search(base_dn, "(objectClass=organizationalUnit)", attributes=["distinguishedName", "ou"])
+
+    ous = []
+    for entry in conn.entries:
+        try:
+            dn = str(entry.distinguishedName)
+        except Exception:
+            dn = str(entry.distinguishedName.value)
+        ous.append(dn)
+
+    if not ous:
+        print("\n[bold cyan]Organizational Units[/bold cyan]")
+        print("[yellow]No OUs found.[/yellow]")
+        return
+
+    # Shallowest (closest to the domain root) first, then alphabetically --
+    # reads roughly top-down instead of in arbitrary LDAP result order.
+    ous.sort(key=lambda dn: (dn.upper().count("OU="), dn.upper()))
+
+    print(f"\n[bold cyan]Organizational Units ({len(ous)})[/bold cyan]")
+
+    type_style = {
+        "computer": ("yellow", "computer"),
+        "group": ("magenta", "group"),
+        "organizationalUnit": ("cyan", "OU"),
+        "user": ("green", "user"),
+    }
+
+    for ou_dn in ous:
+        print(f"\n[bold cyan]OU: {ou_dn}[/bold cyan]")
+        conn.search(ou_dn, "(objectClass=*)", search_scope=LEVEL,
+                    attributes=["sAMAccountName", "cn", "objectClass"])
+
+        if not conn.entries:
+            print("  [dim](empty)[/dim]")
+            continue
+
+        for child in conn.entries:
+            classes = child.objectClass.values if "objectClass" in child else []
+            style, label = next(
+                (type_style[c] for c in ("computer", "group", "organizationalUnit", "user") if c in classes),
+                ("white", "object"),
+            )
+            if "sAMAccountName" in child:
+                name = str(child.sAMAccountName)
+            elif "cn" in child:
+                name = str(child.cn)
+            else:
+                name = str(child.entry_dn)
+            print(f"  [bold {style}]|_ {name}[/bold {style}] [dim]({label})[/dim]")
+
+
 def list_users(conn, base_dn, user_cache):
     conn.search(base_dn, "(&(objectClass=User)(!(objectClass=computer)))", attributes=["sAMAccountName", "description"]) # we can add more tho
 
@@ -151,18 +208,10 @@ def list_computers(conn, base_dn):
             if not "Domain Controllers" in distinguishedNamee:
                 print(f"[bold red]{comp} has weakkness try pre2k for this computer[/bold red]")
 
-def kerberoastable(conn, base_dn):
-    conn.search(base_dn, "(&(objectClass=user)(!(objectClass=computer))(servicePrincipalName=*)(!(sAMAccountName=krbtgt)))", attributes=["sAMAccountName", "servicePrincipalName"])
-    print("\n[bold red]Kerberoastable Accounts[/bold red]")
-
-    for entry in conn.entries:
-        user = str(entry.sAMAccountName)
-
-        spn = ""
-
-        if "servicePrincipalName" in entry:
-            spn = str(entry.servicePrincipalName)
-        print(f"[bold red] {user} - {spn}[/bold red]")
+def kerberoastable(conn, base_dn, session=None):
+    """List SPN accounts and, when a session is given, request/print their TGS hashes."""
+    from src.kerberoast import kerberoastable as _kerberoastable
+    return _kerberoastable(conn, base_dn, session=session)
 
 def get_sid(conn, base_dn, username):
     """Retrieve and display the SID for a given user."""
